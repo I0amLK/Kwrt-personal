@@ -92,6 +92,25 @@ jobs:
           chmod +x "${GITHUB_WORKSPACE}/scripts/diy.sh"
           "${GITHUB_WORKSPACE}/scripts/diy.sh" "${GITHUB_WORKSPACE}"
 
+      - name: Exclude the unused ECM-dependent NSS XFRM subpackage
+        working-directory: openwrt
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          recipe = Path("feeds/nss_packages/qca-nss-clients/Makefile")
+          lines = recipe.read_bytes().splitlines(keepends=True)
+          active = b'$(eval $(call KernelPackage,qca-nss-drv-ipsecmgr-xfrm))'
+          matches = [i for i, line in enumerate(lines) if line.rstrip(b"\r\n") == active]
+          if len(matches) != 1:
+              raise SystemExit(f"Expected exactly one active NSS XFRM registration in {recipe}; found {len(matches)}")
+          # Keep the other NSS clients and wired drivers. OpenWrt aggregates all
+          # registered subpackages' prerequisites into the source compile graph.
+          lines[matches[0]] = b"# Omitted in AX5 non-ECM build: " + lines[matches[0]]
+          recipe.write_bytes(b"".join(lines))
+          print("Disabled only the ECM-dependent NSS XFRM subpackage")
+          PYEOF
+
       - name: Load diffconfig and strictly verify critical options
         working-directory: openwrt
         run: |
@@ -127,6 +146,8 @@ jobs:
             CONFIG_PACKAGE_MAC80211_NSS_SUPPORT
             CONFIG_PACKAGE_MAC80211_NSS_REDIRECT
             CONFIG_PACKAGE_kmod-qca-nss-ecm
+            CONFIG_PACKAGE_kmod-qca-nss-drv-ipsecmgr-xfrm
+            CONFIG_PACKAGE_kmod-qca-nss-drv-ovpn-link
             CONFIG_PACKAGE_qca-nss-pbuf
             CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr
           )
@@ -137,6 +158,28 @@ jobs:
             fi
           done
           echo "ALL CRITICAL CONFIG ASSERTIONS PASSED!"
+
+      - name: Verify NSS client build dependencies before downloading
+        working-directory: openwrt
+        run: |
+          info=tmp/.packageinfo
+          if ! grep -Fxq 'Package: kmod-qca-nss-drv-bridge-mgr' "$info" ||
+             grep -Fxq 'Package: kmod-qca-nss-drv-ipsecmgr-xfrm' "$info"; then
+            echo "::error::NSS metadata must retain bridge-mgr and omit the XFRM subpackage"
+            exit 1
+          fi
+          deps=tmp/.packagedeps
+          test -s "$deps"
+          rule='$(curdir)/feeds/nss_packages/qca-nss-clients/compile += '
+          if ! client_deps=$(grep -F "$rule" "$deps"); then
+            echo "::error::Missing qca-nss-clients compile dependency rule"
+            exit 1
+          fi
+          printf '%s\n' "$client_deps" | tee "${GITHUB_WORKSPACE}/debug_out/nss-clients-compile-deps.txt"
+          if grep -Fq '/qca-nss-ecm/compile' <<< "$client_deps"; then
+            echo "::error::qca-nss-clients still pulls qca-nss-ecm into the compile graph"
+            exit 1
+          fi
 
       - name: Restore OpenWrt dl cache
         id: cache-dl
