@@ -1,0 +1,76 @@
+#!/bin/sh
+# First-boot safe defaults for Redmi AX5 (non-NSS pure upstream ath11k)
+
+# 1. Strip any legacy nss_offload= parameter from /etc/modules.d/ath11k
+#    (Pure upstream ath11k does not accept nss_offload= and would fail to load.)
+if [ -f /etc/modules.d/ath11k ] && grep -q "nss_offload=" /etc/modules.d/ath11k; then
+    echo "ath11k" > /etc/modules.d/ath11k
+fi
+
+# 2. Ensure LAN IP = 10.0.0.1 and IPv6 NAT6 Scheme A defaults
+uci -q batch <<'EOF'
+set network.lan.ipaddr='10.0.0.1'
+set network.globals.ula_prefix='fd00:10:0::/48'
+set network.wan6.sourcefilter='0'
+set firewall.@defaults[0].tcpcca='bbr'
+set firewall.@defaults[0].flow_offloading='0'
+set firewall.@defaults[0].flow_offloading_hw='0'
+set dhcp.lan.ra='server'
+set dhcp.lan.dhcpv6='server'
+set dhcp.lan.ra_default='2'
+set dhcp.lan.max_preferred_lifetime='1800'
+set dhcp.lan.max_valid_lifetime='3600'
+delete dhcp.lan.ra_flags
+EOF
+
+# Enable IPv6 masquerading on wan zone
+wan_idx=$(uci show firewall | sed -n "s/^firewall\.@zone\[\([0-9]*\)\]\.name='wan'$/\1/p" | head -n 1)
+if [ -n "$wan_idx" ]; then
+    uci -q set "firewall.@zone[${wan_idx}].masq=1"
+    uci -q set "firewall.@zone[${wan_idx}].masq6=1"
+fi
+
+# 3. Only on clean flash (stock default_radio* present): enable safe setup Wi-Fi
+#    so the router is accessible over both Ethernet (10.0.0.1) and Wi-Fi.
+if uci -q get wireless.default_radio0 >/dev/null 2>&1; then
+    uci -q batch <<'EOF'
+set wireless.radio0.disabled='0'
+set wireless.radio0.country='CN'
+set wireless.radio0.channel='149'
+set wireless.radio0.htmode='HE80'
+set wireless.default_radio0.disabled='0'
+set wireless.default_radio0.ssid='Redmi_AX5_5G_Setup'
+set wireless.default_radio0.encryption='psk2'
+set wireless.default_radio0.key='12345678'
+EOF
+fi
+
+if uci -q get wireless.default_radio1 >/dev/null 2>&1; then
+    uci -q batch <<'EOF'
+set wireless.radio1.disabled='0'
+set wireless.radio1.country='CN'
+set wireless.radio1.channel='13'
+set wireless.radio1.htmode='HE20'
+set wireless.radio1.txpower='20'
+set wireless.default_radio1.disabled='0'
+set wireless.default_radio1.ssid='Redmi_AX5_2G_Setup'
+set wireless.default_radio1.encryption='psk2'
+set wireless.default_radio1.key='12345678'
+EOF
+fi
+
+uci commit network
+uci commit firewall
+uci commit dhcp
+uci commit wireless
+
+# 4. Register blackbox script in cron & sysupgrade.conf
+mkdir -p /etc/crontabs
+grep -qF "/usr/sbin/mem-watchdog-log.sh" /etc/crontabs/root 2>/dev/null || \
+    echo "*/30 * * * * /usr/sbin/mem-watchdog-log.sh" >> /etc/crontabs/root
+
+for f in /etc/sysctl.d/99-network-opt.conf /usr/sbin/mem-watchdog-log.sh /etc/mem-blackbox.log; do
+    grep -qxF "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
+done
+
+exit 0
