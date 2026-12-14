@@ -9,7 +9,7 @@
   - 保留有线网口底层驱动 `qca-nss-dp` / `qca-nss-drv`（`lan1..3`、`wan` 正常工作）；
   - **编译期彻底关闭 `CONFIG_ATH11K_NSS_SUPPORT` 与 `CONFIG_PACKAGE_MAC80211_NSS_SUPPORT`**：跳过 `package/kernel/mac80211/patches/nss/` 全部魔改补丁，直接编译 **纯净上游 Linux `6.18.67` `ath11k`**，根除 `tx completion mismatch` 刷屏与 `data pkts pending → 8192` 约 20 小时定时死锁；
   - 编译前由 `scripts/verify_dp_rx_barrier.py` 严格断言无 `nss_offload` 残留，并核验/补全 `dp_rx.c` 中的 `dma_rmb()` 内存屏障（OpenWrt `#24416`）；
-  - 彻底剔除零收益/易泄漏的 `qca-nss-ecm`、`qca-nss-pbuf`、`kmod-qca-nss-drv-wifi-meshmgr`、`nft_fullcone` 与大体积 `quickstart`；
+  - 彻底剔除零收益/易泄漏的 `qca-nss-ecm`、`qca-nss-pbuf`、`kmod-qca-nss-drv-wifi-meshmgr` 与大体积 `quickstart`（`firewall4` 硬依赖的 `kmod-nft-fullcone` 运行期通过 `fullcone='0'` 保持关闭）；
   - 预装校园网与双线必备包：`wpad-openssl`（支持 802.1X PEAP/EAP-MSCHAPv2）、`mwan3`、`luci-app-mwan3`、`dnsmasq-full`、`odhcpd-ipv6only`、`kmod-tcp-bbr`、轻量 `uhttpd` 中文 LuCI；
   - 默认有线管理口 LAN IP 为 `10.0.0.1`（测试构建默认不拉起弱口令 Wi-Fi，通过有线网口登录管理；`99-redmi-ax5-defaults` 首启脚本仅做幂等定时日志与保存列表注册，绝不覆盖用户现有配置）。
 

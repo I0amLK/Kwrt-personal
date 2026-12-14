@@ -129,7 +129,6 @@ jobs:
             CONFIG_PACKAGE_kmod-qca-nss-ecm
             CONFIG_PACKAGE_qca-nss-pbuf
             CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr
-            CONFIG_PACKAGE_kmod-nft-fullcone
           )
           for sym in "${FORBIDDEN_YM[@]}"; do
             if grep -qE "^${sym}=[ym]$" .config; then
@@ -316,7 +315,6 @@ jobs:
             kmod-qca-nss-ecm
             qca-nss-pbuf
             kmod-qca-nss-drv-wifi-meshmgr
-            kmod-nft-fullcone
           )
           for pkg in "${FORBIDDEN_PKGS[@]}"; do
             if grep -qE "^${pkg} - " "${MANIFEST}"; then
@@ -388,7 +386,7 @@ jobs:
             - `CONFIG_ATH11K_NSS_SUPPORT=n` — completely skips Qualcomm NSS Wi-Fi offload patches; verified zero `nss_offload` strings in compiled `ath11k.ko`
             - `CONFIG_NF_CONNTRACK_DSCPREMARK_EXT=n` explicitly configured with strict `FAIL_ON_UNCONFIGURED=1` preserved
             - `CONFIG_IPQ_MEM_PROFILE_512=y` & `CONFIG_ATH11K_MEM_PROFILE_512M=y`
-            - Disabled `qca-nss-ecm`, `qca-nss-pbuf`, `kmod-qca-nss-drv-wifi-meshmgr`, `nft-fullcone`
+            - Disabled `qca-nss-ecm`, `qca-nss-pbuf`, `kmod-qca-nss-drv-wifi-meshmgr`
             - Verified packages in manifest: `ath11k-firmware-ipq6018`, `ipq-wifi-redmi_ax5`, `wpad-openssl`, `mwan3`, `dnsmasq-full`, `odhcpd-ipv6only`, `kmod-qca-nss-dp`, `kmod-qca-nss-drv`
 
             **IMPORTANT before flashing:** `/etc/init.d/boot` runs `kmodloader` BEFORE `uci-defaults`, so you MUST clean legacy `nss_offload=...` from `/etc/modules.d/ath11k` BEFORE flashing (or run clean `sysupgrade -n`), and keep an Ethernet cable ready (`10.0.0.1`)!
