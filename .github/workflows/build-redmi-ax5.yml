@@ -9,14 +9,14 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish firmware as a GitHub Release (easy direct download)"
+        description: "Publish firmware as a GitHub Release (manual opt-in only after verification)"
         required: false
-        default: true
+        default: false
         type: boolean
-      openwrt_branch:
-        description: "LiBwrt/openwrt-6.x branch"
+      openwrt_commit:
+        description: "Pinned LiBwrt/openwrt-6.x commit SHA (25.12-nss)"
         required: false
-        default: "25.12-nss"
+        default: "66866639e6e5a549563960afb176366c8ecd474f"
         type: string
 
 permissions:
@@ -59,18 +59,32 @@ jobs:
             scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl \
             unzip vim wget xmlto xxd zlib1g-dev zstd
 
-      - name: Clone LiBwrt/openwrt-6.x source
+      - name: Checkout pinned LiBwrt/openwrt-6.x source
         run: |
-          git clone --depth=1 -b "${{ inputs.openwrt_branch || '25.12-nss' }}" \
-            https://github.com/LiBwrt/openwrt-6.x.git openwrt
+          mkdir -p debug_out
+          OPENWRT_REF="${{ inputs.openwrt_commit || '66866639e6e5a549563960afb176366c8ecd474f' }}"
+          git init openwrt
           cd openwrt
+          git remote add origin https://github.com/LiBwrt/openwrt-6.x.git
+          git fetch --depth=1 origin "${OPENWRT_REF}"
+          git -c advice.detachedHead=false checkout FETCH_HEAD
           git log -1 --oneline
 
-      - name: Update and install feeds
+      - name: Lock, update, and install feeds
         working-directory: openwrt
         run: |
+          cp "${GITHUB_WORKSPACE}/configs/feeds.conf.locked" feeds.conf
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          {
+            echo "build_repo_commit=$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD)"
+            echo "openwrt_commit=$(git rev-parse HEAD)"
+            for d in feeds/*; do
+              if [ -d "$d/.git" ]; then
+                echo "feed_$(basename "$d")=$(git -C "$d" rev-parse HEAD)"
+              fi
+            done
+          } | tee "${GITHUB_WORKSPACE}/debug_out/provenance.txt"
 
       - name: Apply Redmi AX5 non-NSS customizations
         working-directory: openwrt
@@ -78,38 +92,59 @@ jobs:
           chmod +x "${GITHUB_WORKSPACE}/scripts/diy.sh"
           "${GITHUB_WORKSPACE}/scripts/diy.sh" "${GITHUB_WORKSPACE}"
 
-      - name: Load diffconfig and verify critical non-NSS options
+      - name: Load diffconfig and strictly verify critical options
         working-directory: openwrt
         run: |
           cp "${GITHUB_WORKSPACE}/configs/redmi_ax5_nonss.config" .config
           make defconfig
+          cp .config "${GITHUB_WORKSPACE}/debug_out/openwrt.config"
 
-          echo "=== Verifying resolved .config ==="
-          grep -E "^CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_redmi_ax5=y$" .config
-          grep -E "^CONFIG_IPQ_MEM_PROFILE_512=y$" .config
-          grep -E "^CONFIG_ATH11K_MEM_PROFILE_512M=y$" .config
-          grep -E "^CONFIG_PACKAGE_mwan3=y$" .config
-          grep -E "^CONFIG_PACKAGE_wpad-openssl=y$" .config
+          echo "=== Verifying required options (=y) ==="
+          REQUIRED_Y=(
+            CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_redmi_ax5
+            CONFIG_IPQ_MEM_PROFILE_512
+            CONFIG_ATH11K_MEM_PROFILE_512M
+            CONFIG_PACKAGE_ath11k-firmware-ipq6018
+            CONFIG_PACKAGE_ipq-wifi-redmi_ax5
+            CONFIG_PACKAGE_wpad-openssl
+            CONFIG_PACKAGE_mwan3
+            CONFIG_PACKAGE_dnsmasq-full
+            CONFIG_PACKAGE_odhcpd-ipv6only
+            CONFIG_PACKAGE_kmod-qca-nss-dp
+            CONFIG_PACKAGE_kmod-qca-nss-drv
+          )
+          for sym in "${REQUIRED_Y[@]}"; do
+            if ! grep -qE "^${sym}=y$" .config; then
+              echo "::error::Missing required config option: ${sym}=y"
+              exit 1
+            fi
+          done
 
-          if grep -qE "^CONFIG_ATH11K_NSS_SUPPORT=y$" .config; then
-            echo "FATAL: CONFIG_ATH11K_NSS_SUPPORT=y is still enabled!" >&2
-            exit 1
-          fi
-          if grep -qE "^CONFIG_PACKAGE_MAC80211_NSS_SUPPORT=y$" .config; then
-            echo "FATAL: CONFIG_PACKAGE_MAC80211_NSS_SUPPORT=y is still enabled!" >&2
-            exit 1
-          fi
-          if grep -qE "^CONFIG_PACKAGE_kmod-qca-nss-ecm=y$" .config; then
-            echo "FATAL: CONFIG_PACKAGE_kmod-qca-nss-ecm=y is still enabled!" >&2
-            exit 1
-          fi
+          echo "=== Verifying forbidden NSS/offload options are neither y nor m ==="
+          FORBIDDEN_YM=(
+            CONFIG_ATH11K_NSS_SUPPORT
+            CONFIG_ATH11K_NSS_MESH_SUPPORT
+            CONFIG_PACKAGE_MAC80211_NSS_SUPPORT
+            CONFIG_PACKAGE_MAC80211_NSS_REDIRECT
+            CONFIG_PACKAGE_kmod-qca-nss-ecm
+            CONFIG_PACKAGE_qca-nss-pbuf
+            CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr
+            CONFIG_PACKAGE_kmod-nft-fullcone
+          )
+          for sym in "${FORBIDDEN_YM[@]}"; do
+            if grep -qE "^${sym}=[ym]$" .config; then
+              echo "::error::Forbidden option enabled (y or m): $(grep -E "^${sym}=[ym]$" .config)"
+              exit 1
+            fi
+          done
           echo "ALL CRITICAL CONFIG ASSERTIONS PASSED!"
 
-      - name: Cache OpenWrt dl directory
-        uses: actions/cache@v4
+      - name: Restore OpenWrt dl cache
+        id: cache-dl
+        uses: actions/cache/restore@v4
         with:
           path: openwrt/dl
-          key: openwrt-dl-${{ hashFiles('configs/redmi_ax5_nonss.config') }}
+          key: openwrt-dl-${{ hashFiles('configs/redmi_ax5_nonss.config', 'configs/feeds.conf.locked') }}
           restore-keys: |
             openwrt-dl-
 
@@ -117,50 +152,230 @@ jobs:
         working-directory: openwrt
         run: |
           make download -j8 || make download -j2 V=s
-          find dl -size -1024c -exec ls -l {} \; -exec rm -f {} \;
 
-      - name: Build tools/toolchain and verify pure upstream ath11k source
+      - name: Save OpenWrt dl cache
+        if: steps.cache-dl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: openwrt/dl
+          key: openwrt-dl-${{ hashFiles('configs/redmi_ax5_nonss.config', 'configs/feeds.conf.locked') }}
+
+      - name: "Stage 1: Build tools, toolchain, and kernel (make prepare)"
         working-directory: openwrt
         run: |
-          make tools/install -j$(nproc) || make tools/install -j1 V=s
-          make toolchain/install -j$(nproc) || make toolchain/install -j1 V=s
-          make target/linux/prepare V=s
-          make package/kernel/mac80211/prepare V=s
-          python3 "${GITHUB_WORKSPACE}/scripts/verify_dp_rx_barrier.py"
-
-      - name: Compile Redmi AX5 firmware
-        working-directory: openwrt
-        run: |
-          echo "Building with $(nproc) threads..."
-          if ! make -j$(nproc); then
-            echo "=== Parallel build failed; retrying with -j1 V=s ==="
-            set -o pipefail
-            if ! make -j1 V=s 2>&1 | tee /tmp/build_fail.log; then
-              ERR_TAIL=$(tail -n 25 /tmp/build_fail.log | tr '\n' ' ' | sed 's/%/%25/g' | cut -c1-1200)
-              echo "::error::Compile failed: ${ERR_TAIL}"
-              exit 1
+          shopt -s nullglob
+          set -o pipefail
+          if ! make -j"$(nproc)" prepare V=s 2>&1 | tee "${GITHUB_WORKSPACE}/debug_out/stage1_prepare.log"; then
+            echo "=== Stage 1 parallel make prepare failed; retrying with -j1 V=s ==="
+            make -j1 V=s prepare 2>&1 | tee "${GITHUB_WORKSPACE}/debug_out/stage1_prepare_j1.log" || true
+            LINUX_DIRS=( build_dir/target-*/linux-qualcommax_ipq60xx/linux-* )
+            if [ "${#LINUX_DIRS[@]}" -eq 1 ] && [ -d "${LINUX_DIRS[0]}" ]; then
+              [ -f "${LINUX_DIRS[0]}/.config.set" ] && cp "${LINUX_DIRS[0]}/.config.set" "${GITHUB_WORKSPACE}/debug_out/kernel.config.set"
+              [ -f "${LINUX_DIRS[0]}/.config" ] && cp "${LINUX_DIRS[0]}/.config" "${GITHUB_WORKSPACE}/debug_out/kernel.config"
+              echo "=== Running listnewconfig in ${LINUX_DIRS[0]} ==="
+              make -C "${LINUX_DIRS[0]}" ARCH=arm64 listnewconfig > "${GITHUB_WORKSPACE}/debug_out/kernel_listnewconfig.log" 2>&1 || true
+              cat "${GITHUB_WORKSPACE}/debug_out/kernel_listnewconfig.log" || true
             fi
+            ERR_TAIL=$(tail -n 30 "${GITHUB_WORKSPACE}/debug_out/stage1_prepare_j1.log" | tr '\n' ' ' | sed 's/%/%25/g' | cut -c1-1200)
+            echo "::error::Stage 1 (make prepare) failed: ${ERR_TAIL}"
+            exit 1
           fi
 
-      - name: Collect firmware artifacts and checksums
-        run: |
-          mkdir -p release_out
-          BIN_DIR="openwrt/bin/targets/qualcommax/ipq60xx"
-          cp -v "${BIN_DIR}"/*redmi_ax5* release_out/
-          cp -v openwrt/.config release_out/build.config
-          (cd release_out && sha256sum * > sha256sums.txt)
-          ls -lh release_out/
-          cat release_out/sha256sums.txt
+          LINUX_DIRS=( build_dir/target-*/linux-qualcommax_ipq60xx/linux-* )
+          if [ "${#LINUX_DIRS[@]}" -ne 1 ] || [ ! -d "${LINUX_DIRS[0]}" ]; then
+            echo "::error::Expected exactly 1 linux build dir, found ${#LINUX_DIRS[@]}: ${LINUX_DIRS[*]}"
+            exit 1
+          fi
+          LINUX_DIR="${LINUX_DIRS[0]}"
+          echo "Verified single linux build dir: ${LINUX_DIR}"
 
-      - name: Upload build artifacts
+          cp "${LINUX_DIR}/.config.set" "${GITHUB_WORKSPACE}/debug_out/kernel.config.set"
+          cp "${LINUX_DIR}/.config" "${GITHUB_WORKSPACE}/debug_out/kernel.config"
+          [ -f "${LINUX_DIR}/.vermagic" ] && cp "${LINUX_DIR}/.vermagic" "${GITHUB_WORKSPACE}/debug_out/kernel.vermagic"
+
+          for f in "${LINUX_DIR}/.config.set" "${LINUX_DIR}/.config"; do
+            if ! grep -qFx "# CONFIG_NF_CONNTRACK_DSCPREMARK_EXT is not set" "$f"; then
+              echo "::error::Expected '# CONFIG_NF_CONNTRACK_DSCPREMARK_EXT is not set' in $f"
+              exit 1
+            fi
+            if grep -qE "^CONFIG_NF_CONNTRACK_DSCPREMARK_EXT=[ym]$" "$f"; then
+              echo "::error::Unexpected enabled CONFIG_NF_CONNTRACK_DSCPREMARK_EXT in $f"
+              exit 1
+            fi
+          done
+
+          diff -u "${LINUX_DIR}/.config.set" "${LINUX_DIR}/.config" > "${GITHUB_WORKSPACE}/debug_out/kernel_config.diff" || true
+          echo "=== Kernel .config.set vs .config diff lines: $(wc -l < "${GITHUB_WORKSPACE}/debug_out/kernel_config.diff") ==="
+          head -n 60 "${GITHUB_WORKSPACE}/debug_out/kernel_config.diff" || true
+          gzip -f "${GITHUB_WORKSPACE}/debug_out/stage1_prepare.log"
+
+      - name: "Stage 2: Prepare, verify pure non-NSS ath11k + dma_rmb(), and compile mac80211"
+        working-directory: openwrt
+        run: |
+          shopt -s nullglob
+          set -o pipefail
+          make package/kernel/mac80211/prepare V=s
+          python3 "${GITHUB_WORKSPACE}/scripts/verify_dp_rx_barrier.py" "${GITHUB_WORKSPACE}/debug_out/dp_rx_dma_rmb.diff"
+
+          if ! make -j"$(nproc)" package/kernel/mac80211/compile V=s; then
+            echo "=== mac80211 parallel compile failed; retrying with -j1 V=s ==="
+            make -j1 V=s package/kernel/mac80211/compile 2>&1 | tee "${GITHUB_WORKSPACE}/debug_out/stage2_mac80211_fail.log" || true
+            ERR_TAIL=$(tail -n 30 "${GITHUB_WORKSPACE}/debug_out/stage2_mac80211_fail.log" | tr '\n' ' ' | sed 's/%/%25/g' | cut -c1-1200)
+            echo "::error::Stage 2 (mac80211 compile) failed: ${ERR_TAIL}"
+            exit 1
+          fi
+
+          KO_MATCHES=( build_dir/target-*/linux-qualcommax_ipq60xx/mac80211-regular/backports-*/drivers/net/wireless/ath/ath11k/ath11k.ko )
+          if [ "${#KO_MATCHES[@]}" -ne 1 ] || [ ! -s "${KO_MATCHES[0]}" ]; then
+            echo "::error::Expected exactly 1 compiled ath11k.ko, found ${#KO_MATCHES[@]}: ${KO_MATCHES[*]}"
+            exit 1
+          fi
+          ls -lh "${KO_MATCHES[0]}"
+          strings "${KO_MATCHES[0]}" > /tmp/ath11k_ko_strings.txt
+          if grep -qF "nss_offload" /tmp/ath11k_ko_strings.txt; then
+            echo "::error::FATAL: Found nss_offload string in compiled ath11k.ko!"
+            exit 1
+          fi
+          echo "VERIFIED: Compiled ath11k.ko contains zero nss_offload strings."
+
+      - name: "Stage 3: Compile full Redmi AX5 firmware"
+        working-directory: openwrt
+        run: |
+          set -o pipefail
+          echo "Building full image with $(nproc) threads..."
+          if ! make -j"$(nproc)"; then
+            echo "=== Full build failed; retrying with -j1 V=s ==="
+            make -j1 V=s 2>&1 | tee "${GITHUB_WORKSPACE}/debug_out/stage3_world_fail.log" || true
+            ERR_TAIL=$(tail -n 30 "${GITHUB_WORKSPACE}/debug_out/stage3_world_fail.log" | tr '\n' ' ' | sed 's/%/%25/g' | cut -c1-1200)
+            echo "::error::Stage 3 (full compile) failed: ${ERR_TAIL}"
+            exit 1
+          fi
+
+      - name: "Stage 4: Strictly verify sysupgrade image, metadata, and package manifest"
+        run: |
+          shopt -s nullglob
+          BIN_DIR="openwrt/bin/targets/qualcommax/ipq60xx"
+          echo "=== Output files in ${BIN_DIR} ==="
+          ls -lh "${BIN_DIR}"
+
+          SYS_MATCHES=( "${BIN_DIR}"/*qualcommax-ipq60xx-redmi_ax5-squashfs-sysupgrade.bin )
+          if [ "${#SYS_MATCHES[@]}" -ne 1 ] || [ ! -s "${SYS_MATCHES[0]}" ]; then
+            echo "::error::Expected exactly 1 non-empty redmi_ax5 sysupgrade image, found ${#SYS_MATCHES[@]}: ${SYS_MATCHES[*]}"
+            exit 1
+          fi
+          SYS_BIN="${SYS_MATCHES[0]}"
+
+          MAN_MATCHES=( "${BIN_DIR}"/*redmi_ax5*.manifest )
+          if [ "${#MAN_MATCHES[@]}" -eq 0 ]; then
+            MAN_MATCHES=( "${BIN_DIR}"/*.manifest )
+          fi
+          if [ "${#MAN_MATCHES[@]}" -ne 1 ] || [ ! -s "${MAN_MATCHES[0]}" ]; then
+            echo "::error::Expected exactly 1 non-empty package manifest, found ${#MAN_MATCHES[@]}: ${MAN_MATCHES[*]}"
+            exit 1
+          fi
+          MANIFEST="${MAN_MATCHES[0]}"
+
+          mkdir -p release_out/sysupgrade release_out/other_images release_out/metadata
+
+          # Verify sysupgrade tar/CONTROL/trailer board metadata for RA67 (redmi_ax5 / redmi,ax5)
+          SYS_SIZE=$(wc -c < "${SYS_BIN}")
+          echo "Sysupgrade image: ${SYS_BIN} (${SYS_SIZE} bytes)"
+          tar -tf "${SYS_BIN}" 2>/dev/null > release_out/metadata/sysupgrade_contents.txt || true
+          cat release_out/metadata/sysupgrade_contents.txt || true
+          tar -xOf "${SYS_BIN}" "sysupgrade-redmi_ax5/CONTROL" 2>/dev/null > release_out/metadata/sysupgrade_CONTROL.txt || true
+          cat release_out/metadata/sysupgrade_CONTROL.txt || true
+
+          if ! grep -qE "redmi_ax5|redmi,ax5" release_out/metadata/sysupgrade_contents.txt \
+             && ! grep -qE "redmi_ax5|redmi,ax5" release_out/metadata/sysupgrade_CONTROL.txt \
+             && ! tail -c 4096 "${SYS_BIN}" | grep -qaE "redmi_ax5|redmi,ax5"; then
+            echo "::error::Board metadata (redmi_ax5 / redmi,ax5) not found inside ${SYS_BIN}!"
+            exit 1
+          fi
+
+          # Strictly verify required and forbidden packages in manifest
+          REQUIRED_PKGS=(
+            ath11k-firmware-ipq6018
+            ipq-wifi-redmi_ax5
+            wpad-openssl
+            mwan3
+            dnsmasq-full
+            odhcpd-ipv6only
+            kmod-ath11k
+            kmod-ath11k-ahb
+            kmod-qca-nss-dp
+            kmod-qca-nss-drv
+          )
+          for pkg in "${REQUIRED_PKGS[@]}"; do
+            if ! grep -qE "^${pkg} - " "${MANIFEST}"; then
+              echo "::error::Required package missing from manifest: ${pkg}"
+              exit 1
+            fi
+          done
+
+          FORBIDDEN_PKGS=(
+            kmod-qca-nss-ecm
+            qca-nss-pbuf
+            kmod-qca-nss-drv-wifi-meshmgr
+            kmod-nft-fullcone
+          )
+          for pkg in "${FORBIDDEN_PKGS[@]}"; do
+            if grep -qE "^${pkg} - " "${MANIFEST}"; then
+              echo "::error::Forbidden package present in manifest: ${pkg}"
+              exit 1
+            fi
+          done
+
+          # Separate sysupgrade image, other board images, and metadata cleanly
+          cp -v "${SYS_BIN}" release_out/sysupgrade/
+          (cd release_out/sysupgrade && sha256sum * > sha256sums.txt)
+
+          OTHER_MATCHES=( "${BIN_DIR}"/*redmi_ax5* )
+          for f in "${OTHER_MATCHES[@]}"; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              "${SYS_BIN}"|*.manifest) continue ;;
+              *) cp -v "$f" release_out/other_images/ ;;
+            esac
+          done
+          if [ -n "$(ls -A release_out/other_images)" ]; then
+            (cd release_out/other_images && sha256sum * > sha256sums.txt)
+          fi
+
+          cp -v openwrt/.config release_out/metadata/build.config
+          cp -v "${MANIFEST}" release_out/metadata/
+          for f in debug_out/provenance.txt debug_out/kernel.config.set debug_out/kernel.config debug_out/kernel_config.diff debug_out/dp_rx_dma_rmb.diff; do
+            [ -f "$f" ] && cp -v "$f" release_out/metadata/
+          done
+          (cd release_out/metadata && sha256sum * > sha256sums.txt)
+
+          echo "=== Verified sysupgrade SHA-256 ==="
+          cat release_out/sysupgrade/sha256sums.txt
+
+      - name: Upload test build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: redmi-ax5-clean-nonss-${{ github.run_number }}
+          name: redmi-ax5-test-run-${{ github.run_number }}
           path: release_out/
           retention-days: 30
 
+      - name: Upload failure diagnostics
+        if: failure()
+        run: |
+          mkdir -p debug_out
+          [ -f openwrt/.config ] && cp openwrt/.config debug_out/openwrt.config || true
+          [ -f debug_out/stage1_prepare.log ] && gzip -f debug_out/stage1_prepare.log || true
+          ls -lh debug_out/ || true
+
+      - name: Upload failure diagnostics artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redmi-ax5-failure-diag-${{ github.run_number }}
+          path: debug_out/
+          retention-days: 14
+
       - name: Publish GitHub Release
-        if: ${{ inputs.publish_release != false }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: redmi-ax5-nonss-${{ github.run_number }}
@@ -168,11 +383,15 @@ jobs:
           body: |
             Clean upstream non-NSS `ath11k` (backports `6.18.67`, `dma_rmb()` verified) firmware for **Redmi AX5 (RA67, 512MB RAM, 112MiB SMEM `mtd12` partition)**.
 
-            ### Key Fixes
-            - `CONFIG_ATH11K_NSS_SUPPORT=n` — completely skips Qualcomm NSS Wi-Fi offload patches (eliminates `tx completion mismatch` and `data pkts pending -> 8192` TX ring lockups)
+            ### Verification & Key Fixes
+            - Pinned upstream `LiBwrt/openwrt-6.x` commit & locked feeds (recorded in `metadata/provenance.txt`)
+            - `CONFIG_ATH11K_NSS_SUPPORT=n` — completely skips Qualcomm NSS Wi-Fi offload patches; verified zero `nss_offload` strings in compiled `ath11k.ko`
+            - `CONFIG_NF_CONNTRACK_DSCPREMARK_EXT=n` explicitly configured with strict `FAIL_ON_UNCONFIGURED=1` preserved
             - `CONFIG_IPQ_MEM_PROFILE_512=y` & `CONFIG_ATH11K_MEM_PROFILE_512M=y`
-            - Disabled `qca-nss-ecm`, `qca-nss-pbuf`, `nft-fullcone`
-            - Pre-installed `mwan3`, `luci-app-mwan3`, `wpad-openssl` (802.1X PEAP), `dnsmasq-full`, `odhcpd-ipv6only`, `kmod-tcp-bbr`, Chinese LuCI
+            - Disabled `qca-nss-ecm`, `qca-nss-pbuf`, `kmod-qca-nss-drv-wifi-meshmgr`, `nft-fullcone`
+            - Verified packages in manifest: `ath11k-firmware-ipq6018`, `ipq-wifi-redmi_ax5`, `wpad-openssl`, `mwan3`, `dnsmasq-full`, `odhcpd-ipv6only`, `kmod-qca-nss-dp`, `kmod-qca-nss-drv`
 
-            **IMPORTANT before flashing via `sysupgrade`:** remove `nss_offload=...` from `/etc/modules.d/ath11k` on the router first, and keep an Ethernet cable ready!
-          files: release_out/*
+            **IMPORTANT before flashing:** `/etc/init.d/boot` runs `kmodloader` BEFORE `uci-defaults`, so you MUST clean legacy `nss_offload=...` from `/etc/modules.d/ath11k` BEFORE flashing (or run clean `sysupgrade -n`), and keep an Ethernet cable ready (`10.0.0.1`)!
+          files: |
+            release_out/sysupgrade/*
+            release_out/metadata/*
