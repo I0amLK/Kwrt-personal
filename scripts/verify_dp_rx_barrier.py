@@ -11,9 +11,16 @@ from pathlib import Path
 
 
 def main() -> int:
-    matches = glob.glob("build_dir/target-*/linux-qualcommax_ipq60xx/backports-*/drivers/net/wireless/ath/ath11k/dp_rx.c")
+    matches = sorted(
+        glob.glob(
+            "build_dir/target-*/linux-qualcommax_ipq60xx/**/backports-*/drivers/net/wireless/ath/ath11k/dp_rx.c",
+            recursive=True,
+        )
+    )
     if not matches:
-        print("ERROR: Could not locate prepared ath11k dp_rx.c!", file=sys.stderr)
+        msg = "ERROR: Could not locate prepared ath11k dp_rx.c!"
+        print(msg, file=sys.stderr)
+        print(f"::error::{msg}")
         return 1
 
     dp_rx = Path(matches[0])
@@ -24,9 +31,12 @@ def main() -> int:
     nss_c = ath11k_dir / "nss.c"
     core_c = (ath11k_dir / "core.c").read_text()
     if nss_c.exists() or "nss_offload" in core_c:
-        print("ERROR: NSS Wi-Fi offload patch detected in ath11k source! Expected pure upstream non-NSS ath11k.", file=sys.stderr)
+        msg = "ERROR: NSS Wi-Fi offload patch detected in ath11k source! Expected pure upstream non-NSS ath11k."
+        print(msg, file=sys.stderr)
+        print(f"::error::{msg}")
         return 1
     print("OK: Verified pure upstream non-NSS ath11k (no nss.c, no nss_offload).")
+    print(f"::notice::Verified pure upstream non-NSS ath11k at {dp_rx}")
 
     # 2. Check dma_rmb() inside ath11k_dp_process_rx()
     src = dp_rx.read_text()
@@ -40,6 +50,7 @@ def main() -> int:
 
     if "dma_rmb()" in fn_body:
         print("OK: dma_rmb() barrier is already present inside ath11k_dp_process_rx().")
+        print("::notice::dma_rmb() barrier already present in ath11k_dp_process_rx().")
         return 0
 
     # Insert dma_rmb() right after ath11k_hal_srng_access_begin(ab, srng);
@@ -52,6 +63,7 @@ def main() -> int:
     new_src = src[:fn_start] + new_fn_body + (src[fn_end:] if fn_end != -1 else "")
     dp_rx.write_text(new_src)
     print("PATCHED: Inserted dma_rmb() after ath11k_hal_srng_access_begin(ab, srng) in ath11k_dp_process_rx().")
+    print("::notice::Patched dma_rmb() into ath11k_dp_process_rx().")
     return 0
 
 

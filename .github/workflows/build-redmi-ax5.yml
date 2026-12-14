@@ -105,6 +105,14 @@ jobs:
           fi
           echo "ALL CRITICAL CONFIG ASSERTIONS PASSED!"
 
+      - name: Cache OpenWrt dl directory
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: openwrt-dl-${{ hashFiles('configs/redmi_ax5_nonss.config') }}
+          restore-keys: |
+            openwrt-dl-
+
       - name: Download source packages
         working-directory: openwrt
         run: |
@@ -124,7 +132,15 @@ jobs:
         working-directory: openwrt
         run: |
           echo "Building with $(nproc) threads..."
-          make -j$(nproc) || make -j1 V=s
+          if ! make -j$(nproc); then
+            echo "=== Parallel build failed; retrying with -j1 V=s ==="
+            set -o pipefail
+            if ! make -j1 V=s 2>&1 | tee /tmp/build_fail.log; then
+              ERR_TAIL=$(tail -n 25 /tmp/build_fail.log | tr '\n' ' ' | sed 's/%/%25/g' | cut -c1-1200)
+              echo "::error::Compile failed: ${ERR_TAIL}"
+              exit 1
+            fi
+          fi
 
       - name: Collect firmware artifacts and checksums
         run: |
